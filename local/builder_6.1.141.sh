@@ -402,6 +402,7 @@ if [[ "$APPLY_MISC_OPT" == [yY] ]]; then
     reduce_gc_thread_sleep_time.patch
     int_sqrt.patch
     clear_page_16bytes_align.patch
+    reduce_freeze_timeout.patch
   )
   for p in "${PATCHES[@]}"; do
     echo ">>> 应用杂项优化补丁: $p"
