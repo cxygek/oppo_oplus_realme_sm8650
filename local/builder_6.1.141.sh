@@ -9,8 +9,33 @@ cd "$SCRIPT_DIR"
 echo "===== 欧加真SM8650通用6.1.141 A15 OKI内核本地编译脚本 By Coolapk@cctv18 ====="
 echo ">>> 读取用户配置..."
 MANIFEST=${MANIFEST:-oppo+oplus+realme}
-read -p "请输入自定义内核后缀（默认：android14-11-o-gca13bffobf09）: " CUSTOM_SUFFIX
-CUSTOM_SUFFIX=${CUSTOM_SUFFIX:-android14-11-o-gca13bffobf09}
+
+# ===== 解析 uname -a，自动生成内核后缀与编译时间戳 =====
+read -p "直接粘贴官方内核 uname -a 输出(留空则使用默认后缀 android14-11-o-gca13bffobf09 与编译时间): " UNAME_INPUT
+PARSED_SUFFIX=""
+PARSED_TIMESTAMP=""
+if [[ -n "$UNAME_INPUT" ]]; then
+  echo ">>> 检测到输入的 uname -a 信息，开始提取..."
+  # 1. 自动提取内核后缀: 提取第3字段中第一个 '-' 后面的全部内容
+  PARSED_SUFFIX=$(echo "$UNAME_INPUT" | awk '{print $3}' | cut -d'-' -f2-)
+  # 2. 自动提取时间戳: 匹配 PREEMPT 之后至 aarch64 之前的日期部分
+  PARSED_TIMESTAMP=$(echo "$UNAME_INPUT" | sed -n 's/.*PREEMPT \(.*\) aarch64.*/\1/p')
+  if [[ -n "$PARSED_SUFFIX" ]]; then
+    echo ">>> 解析到内核后缀: $PARSED_SUFFIX"
+  else
+    echo ">>> 未能解析出内核后缀，将使用默认后缀"
+  fi
+  if [[ -n "$PARSED_TIMESTAMP" ]]; then
+    echo ">>> 解析到编译时间戳: $PARSED_TIMESTAMP"
+    export KBUILD_BUILD_TIMESTAMP="$PARSED_TIMESTAMP"
+  else
+    echo ">>> 未能解析出编译时间戳，将使用编译时刻系统时间"
+  fi
+else
+  echo ">>> 未输入 uname -a，将使用默认后缀与编译时间"
+fi
+
+CUSTOM_SUFFIX=${PARSED_SUFFIX:-android14-11-o-gca13bffobf09}
 read -p "是否启用susfs？(y/n，默认：y): " APPLY_SUSFS
 APPLY_SUSFS=${APPLY_SUSFS:-y}
 read -p "是否启用 KPM？(y-启用 KpatchNext独立kpm实现, n-关闭kpm，默认：n): " USE_PATCH_LINUX
@@ -27,12 +52,18 @@ read -p "是否添加 BBR 等一系列拥塞控制算法？(y添加/n禁用/d默
 APPLY_BBR=${APPLY_BBR:-n}
 read -p "是否添加 Droidspaces 容器支持？(n禁用/s标准/e扩展，默认：n): " APPLY_DROIDSPACES
 APPLY_DROIDSPACES=${APPLY_DROIDSPACES:-n}
+read -p "是否启用 Droidspaces 资源限制(CGROUP_PIDS + CFS_BANDWIDTH，默认：n): " APPLY_DROIDSPACES_LIMITS
+APPLY_DROIDSPACES_LIMITS=${APPLY_DROIDSPACES_LIMITS:-n}
 read -p "是否启用三星SSG IO调度器？(y/n，默认：y): " APPLY_SSG
 APPLY_SSG=${APPLY_SSG:-y}
 read -p "是否启用Re-Kernel？(y/n，默认：n): " APPLY_REKERNEL
 APPLY_REKERNEL=${APPLY_REKERNEL:-n}
 read -p "是否启用内核级基带保护？(y/n，默认：y): " APPLY_BBG
 APPLY_BBG=${APPLY_BBG:-y}
+read -p "是否应用 Unicode Bypass Fix 补丁(修复零字宽漏洞)？(y/n，默认：y): " APPLY_UNICODE_BYPASS_FIX
+APPLY_UNICODE_BYPASS_FIX=${APPLY_UNICODE_BYPASS_FIX:-y}
+read -p "是否应用杂项优化补丁(y/n，默认：y): " APPLY_MISC_OPT
+APPLY_MISC_OPT=${APPLY_MISC_OPT:-y}
 
 if [[ "$KSU_BRANCH" == "y" || "$KSU_BRANCH" == "Y" ]]; then
   KSU_TYPE="SukiSU Ultra"
@@ -50,6 +81,7 @@ echo
 echo "===== 配置信息 ====="
 echo "适用机型: $MANIFEST"
 echo "自定义内核后缀: -$CUSTOM_SUFFIX"
+echo "编译时间戳: ${KBUILD_BUILD_TIMESTAMP:-编译时刻系统时间}"
 echo "KSU分支版本: $KSU_TYPE"
 echo "启用susfs: $APPLY_SUSFS"
 echo "启用 KPM: $USE_PATCH_LINUX"
@@ -58,9 +90,12 @@ echo "应用 lz4kd 补丁: $APPLY_LZ4KD"
 echo "应用网络功能增强优化配置: $APPLY_BETTERNET"
 echo "应用 BBR 等算法: $APPLY_BBR"
 echo "应用 Droidspaces 容器支持: $APPLY_DROIDSPACES"
+echo "启用 Droidspaces 资源限制: $APPLY_DROIDSPACES_LIMITS"
 echo "启用三星SSG IO调度器: $APPLY_SSG"
 echo "启用Re-Kernel: $APPLY_REKERNEL"
 echo "启用内核级基带保护: $APPLY_BBG"
+echo "应用 Unicode Bypass Fix: $APPLY_UNICODE_BYPASS_FIX"
+echo "应用杂项优化补丁: $APPLY_MISC_OPT"
 echo "===================="
 echo
 
@@ -93,6 +128,11 @@ rm -rf kernel_workspace
 mkdir kernel_workspace
 cd kernel_workspace
 git clone --depth=1 https://github.com/cctv18/android_kernel_common_oneplus_sm8650 -b oneplus/sm8650_b_16.0.0_oneplus12_6.1.141 common
+
+# ===== 克隆补丁仓库（统一补丁来源，避免逐个下载） =====
+echo ">>> 克隆补丁仓库..."
+git clone --depth=1 https://github.com/cxygek/oppo_oplus_realme_sm8650.git -b test patch_repo
+PATCH_REPO="$WORKDIR/kernel_workspace/patch_repo"
 echo ">>> 初始化仓库完成"
 
 # ===== 清除 abi 文件、去除 -dirty 后缀 =====
@@ -126,7 +166,7 @@ elif [[ "$KSU_BRANCH" == "n" || "$KSU_BRANCH" == "N" ]]; then
   sed -i "s/KSU_VERSION_TAG_FALLBACK := v0.0.1/KSU_VERSION_TAG_FALLBACK := $KSU_GIT_TAG/g" kernel/Kbuild
   #为KernelSU Next添加WildKSU管理器支持
   cd ../common/drivers/kernelsu
-  wget https://github.com/cctv18/oppo_oplus_realme_sm8650/raw/refs/heads/main/other_patch/apk_sign.patch
+  cp "$PATCH_REPO/other_patch/apk_sign.patch" ./apk_sign.patch
   patch -p2 -N -F 3 < apk_sign.patch || true
 elif [[ "$KSU_BRANCH" == "k" || "$KSU_BRANCH" == "K" ]]; then
   echo ">>> 拉取 KernelSU (tiann/KernelSU) 并设置版本..."
@@ -144,7 +184,7 @@ echo ">>> 应用 SUSFS&hook 补丁..."
 if [[ "$APPLY_SUSFS" == [yY] ]]; then
   echo ">>> 克隆补丁仓库..."
   git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b oki-android14-6.1
-  wget https://github.com/cctv18/oppo_oplus_realme_sm8650/raw/refs/heads/main/other_patch/69_hide_stuff.patch -O ./common/69_hide_stuff.patch
+  cp "$PATCH_REPO/other_patch/69_hide_stuff.patch" ./common/69_hide_stuff.patch
   cp ./susfs4ksu/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch ./common/
   cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
   cp ./susfs4ksu/kernel_patches/include/linux/* ./common/include/linux/
@@ -165,10 +205,9 @@ cd "$WORKDIR/kernel_workspace"
 # ===== 应用 LZ4 & ZSTD 补丁 =====
 if [[ "$APPLY_LZ4" == "y" || "$APPLY_LZ4" == "Y" ]]; then
   echo ">>> 正在添加lz4 1.10.0 & zstd 1.5.7补丁..."
-  git clone --depth=1 https://github.com/cctv18/oppo_oplus_realme_sm8650.git
-  cp ./oppo_oplus_realme_sm8650/zram_patch/001-lz4.patch ./common/
-  cp ./oppo_oplus_realme_sm8650/zram_patch/lz4armv8.S ./common/lib
-  cp ./oppo_oplus_realme_sm8650/zram_patch/002-zstd.patch ./common/
+  cp "$PATCH_REPO/zram_patch/001-lz4.patch" ./common/
+  cp "$PATCH_REPO/zram_patch/lz4armv8.S" ./common/lib
+  cp "$PATCH_REPO/zram_patch/002-zstd.patch" ./common/
   cd "$WORKDIR/kernel_workspace/common"
   git apply -p1 < 001-lz4.patch || true
   patch -p1 -F 3 < 002-zstd.patch || true
@@ -232,9 +271,46 @@ echo "CONFIG_HEADERS_INSTALL=n" >> "$DEFCONFIG_FILE"
 
 # 应用 CVE_2026_43499 修复补丁
 cd common
-wget https://github.com/cctv18/oppo_oplus_realme_sm8650/raw/refs/heads/main/other_patch/cve-2026-43499-rtmutex-6.1.patch
+cp "$PATCH_REPO/other_patch/cve-2026-43499-rtmutex-6.1.patch" ./cve-2026-43499-rtmutex-6.1.patch
 patch -p1 -F 3 < cve-2026-43499-rtmutex-6.1.patch
 cd ..
+
+# ===== 应用 Unicode Bypass Fix 补丁 =====
+if [[ "$APPLY_UNICODE_BYPASS_FIX" == [yY] ]]; then
+  echo ">>> 正在应用 Unicode Bypass Fix 补丁..."
+  cd ./common
+  cp "$PATCH_REPO/other_patch/unicode_bypass_fix.patch" ./unicode_bypass_fix.patch
+  patch -p1 -F 3 < unicode_bypass_fix.patch || true
+  cd ..
+fi
+
+# ===== 应用杂项优化补丁 =====
+if [[ "$APPLY_MISC_OPT" == [yY] ]]; then
+  echo ">>> 正在应用杂项优化补丁..."
+  cd ./common
+  PATCHES=(
+    file_struct_8bytes_align.patch
+    mem_opt_prefetch.patch
+    optimise_memcmp.patch
+    adjust_cpu_scan_order.patch
+    minimise_wakeup_time.patch
+    avoid_extra_s2idle_wake_attempts.patch
+    reduce_cache_pressure.patch
+    disable_cache_hot_buddy.patch
+    increase_sk_mem_packets.patch
+    f2fs_reduce_congestion.patch
+    f2fs_enlarge_min_fsync_blocks.patch
+    reduce_gc_thread_sleep_time.patch
+    int_sqrt.patch
+    clear_page_16bytes_align.patch
+  )
+  for p in "${PATCHES[@]}"; do
+    echo ">>> 应用杂项优化补丁: $p"
+    cp "$PATCH_REPO/other_patch/$p" ./"$p" || exit 1
+    patch -p1 -F 3 < "$p" || echo "警告: $p 应用失败，已跳过"
+  done
+  cd ..
+fi
 
 # 仅在启用了 LZ4KD 补丁时添加相关算法支持
 if [[ "$APPLY_LZ4KD" == "y" || "$APPLY_LZ4KD" == "Y" ]]; then
@@ -276,7 +352,7 @@ if [[ "$APPLY_BETTERNET" == "y" || "$APPLY_BETTERNET" == "Y" ]]; then
   echo "CONFIG_IP6_NF_TARGET_MASQUERADE=y" >> "$DEFCONFIG_FILE"
   #由于部分机型的vintf兼容性检测规则，在开启CONFIG_IP6_NF_NAT后开机会出现"您的设备内部出现了问题。请联系您的设备制造商了解详情。"的提示，故添加一个配置修复补丁，在编译内核时隐藏CONFIG_IP6_NF_NAT=y但不影响对应功能编译
   cd common
-  wget https://github.com/cctv18/oppo_oplus_realme_sm8650/raw/refs/heads/main/other_patch/config.patch
+  cp "$PATCH_REPO/other_patch/config.patch" ./config.patch
   patch -p1 -F 3 < config.patch || true
   cd ..
 fi
@@ -317,14 +393,14 @@ if [[ "$APPLY_DROIDSPACES" == [sSeE] ]]; then
   echo "CONFIG_NTSYNC=y" >> "$DEFCONFIG_FILE"
   cd common
   # 应用 Droidspaces 容器必须补丁
-  wget https://github.com/cctv18/oppo_oplus_realme_sm8650/raw/refs/heads/main/droidspaces_patch/fix_sysvipc_kabi_6_7_8.patch
+  cp "$PATCH_REPO/droidspaces_patch/fix_sysvipc_kabi_6_7_8.patch" ./fix_sysvipc_kabi_6_7_8.patch
   patch -p1 -F 3 < fix_sysvipc_kabi_6_7_8.patch || true
   # 修补 oplus_bsp_midas 行为，避免开机崩溃
-  wget https://github.com/cctv18/oppo_oplus_realme_sm8650/raw/refs/heads/main/droidspaces_patch/fix_oplus_bsp_midas.patch
+  cp "$PATCH_REPO/droidspaces_patch/fix_oplus_bsp_midas.patch" ./fix_oplus_bsp_midas.patch
   patch -p1 -F 3 < fix_oplus_bsp_midas.patch || true
   # 应用 NTSync 补丁
-  wget https://github.com/cctv18/oppo_oplus_realme_sm8650/raw/refs/heads/main/droidspaces_patch/ntsync_base.patch
-  wget https://github.com/cctv18/oppo_oplus_realme_sm8650/raw/refs/heads/main/droidspaces_patch/ntsync_compat_android14-6.1.patch
+  cp "$PATCH_REPO/droidspaces_patch/ntsync_base.patch" ./ntsync_base.patch
+  cp "$PATCH_REPO/droidspaces_patch/ntsync_compat_android14-6.1.patch" ./ntsync_compat_android14-6.1.patch
   patch -p1 -F 3 < ntsync_base.patch || true
   patch -p1 -F 3 < ntsync_compat_android14-6.1.patch || true
   cd ..
@@ -337,10 +413,22 @@ if [[ "$APPLY_DROIDSPACES" == [sSeE] ]]; then
     # 添加 Lindroid EVDI DRM 驱动
     echo "CONFIG_DRM_LINDROID_EVDI=y" >> "$DEFCONFIG_FILE"
     cd common
-    wget https://github.com/cctv18/oppo_oplus_realme_sm8650/raw/refs/heads/main/droidspaces_patch/evdi_drm.patch
+    cp "$PATCH_REPO/droidspaces_patch/evdi_drm.patch" ./evdi_drm.patch
     patch -p1 -F 3 < evdi_drm.patch || true
     cd ..
   fi
+fi
+
+# ===== 启用 Droidspaces 资源限制 =====
+if [[ "$APPLY_DROIDSPACES_LIMITS" == [yY] ]]; then
+  echo ">>> 正在启用 Droidspaces 资源限制..."
+  echo "CONFIG_CFS_BANDWIDTH=y" >> "$DEFCONFIG_FILE"
+  echo "CONFIG_CGROUP_PIDS=y" >> "$DEFCONFIG_FILE"
+  cd ./common
+  # 修复 Cgroup SubSystem 破坏 kabi 导致的 bootloop
+  cp "$PATCH_REPO/droidspaces_patch/fix_cgroup_limits_kabi_6.1.141.patch" ./fix_cgroup_limits_kabi_6.1.141.patch
+  patch -p1 -F 3 < fix_cgroup_limits_kabi_6.1.141.patch || true
+  cd ..
 fi
 
 # ===== 启用三星SSG IO调度器 =====
@@ -406,7 +494,7 @@ cd "$WORKDIR/kernel_workspace/AnyKernel3"
 
 # ===== 如果启用 lz4kd，则下载 zram.zip 并放入当前目录 =====
 if [[ "$APPLY_LZ4KD" == "y" || "$APPLY_LZ4KD" == "Y" ]]; then
-  wget https://raw.githubusercontent.com/cctv18/oppo_oplus_realme_sm8650/refs/heads/main/zram.zip
+  cp "$PATCH_REPO/zram.zip" ./zram.zip
 fi
 
 if [[ "$USE_PATCH_LINUX" == [yY] ]]; then
@@ -434,6 +522,9 @@ fi
 if [[ "$APPLY_DROIDSPACES" == [sSeE] ]]; then
   ZIP_NAME="${ZIP_NAME}-dss"
 fi
+if [[ "$APPLY_DROIDSPACES_LIMITS" == [yY] ]]; then
+  ZIP_NAME="${ZIP_NAME}-dslimits"
+fi
 if [[ "$APPLY_SSG" == "y" || "$APPLY_SSG" == "Y" ]]; then
   ZIP_NAME="${ZIP_NAME}-ssg"
 fi
@@ -442,6 +533,12 @@ if [[ "$APPLY_REKERNEL" == "y" || "$APPLY_REKERNEL" == "Y" ]]; then
 fi
 if [[ "$APPLY_BBG" == "y" || "$APPLY_BBG" == "Y" ]]; then
   ZIP_NAME="${ZIP_NAME}-bbg"
+fi
+if [[ "$APPLY_UNICODE_BYPASS_FIX" == "y" || "$APPLY_UNICODE_BYPASS_FIX" == "Y" ]]; then
+  ZIP_NAME="${ZIP_NAME}-unicodefix"
+fi
+if [[ "$APPLY_MISC_OPT" == "y" || "$APPLY_MISC_OPT" == "Y" ]]; then
+  ZIP_NAME="${ZIP_NAME}-miscopt"
 fi
 
 ZIP_NAME="${ZIP_NAME}-v$(date +%Y%m%d).zip"
