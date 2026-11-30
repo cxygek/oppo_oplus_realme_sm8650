@@ -9,61 +9,110 @@ cd "$SCRIPT_DIR"
 echo "===== 欧加真SM8650通用6.1.141 A15 OKI内核本地编译脚本 By Coolapk@cctv18 ====="
 echo ">>> 读取用户配置..."
 MANIFEST=${MANIFEST:-oppo+oplus+realme}
+CONFIG_FILE="$SCRIPT_DIR/builder_6.1.141.conf"
 
-# ===== 解析 uname -a，自动生成内核后缀与编译时间戳 =====
-read -p "直接粘贴官方内核 uname -a 输出(留空则使用默认后缀 android14-11-o-gca13bffobf09 与编译时间): " UNAME_INPUT
-PARSED_SUFFIX=""
-PARSED_TIMESTAMP=""
-if [[ -n "$UNAME_INPUT" ]]; then
-  echo ">>> 检测到输入的 uname -a 信息，开始提取..."
-  # 1. 自动提取内核后缀: 提取第3字段中第一个 '-' 后面的全部内容
-  PARSED_SUFFIX=$(echo "$UNAME_INPUT" | awk '{print $3}' | cut -d'-' -f2-)
-  # 2. 自动提取时间戳: 匹配 PREEMPT 之后至 aarch64 之前的日期部分
-  PARSED_TIMESTAMP=$(echo "$UNAME_INPUT" | sed -n 's/.*PREEMPT \(.*\) aarch64.*/\1/p')
-  if [[ -n "$PARSED_SUFFIX" ]]; then
-    echo ">>> 解析到内核后缀: $PARSED_SUFFIX"
+# 解析 uname -a，自动生成内核后缀与编译时间戳
+parse_uname() {
+  PARSED_SUFFIX=""
+  PARSED_TIMESTAMP=""
+  if [[ -n "${UNAME_INPUT:-}" ]]; then
+    echo ">>> 检测到输入的 uname -a 信息，开始提取..."
+    # 1. 自动提取内核后缀: 提取第3字段中第一个 '-' 后面的全部内容
+    PARSED_SUFFIX=$(echo "$UNAME_INPUT" | awk '{print $3}' | cut -d'-' -f2-)
+    # 2. 自动提取时间戳: 匹配 PREEMPT 之后至 aarch64 之前的日期部分
+    PARSED_TIMESTAMP=$(echo "$UNAME_INPUT" | sed -n 's/.*PREEMPT \(.*\) aarch64.*/\1/p')
+    if [[ -n "$PARSED_SUFFIX" ]]; then
+      echo ">>> 解析到内核后缀: $PARSED_SUFFIX"
+    else
+      echo ">>> 未能解析出内核后缀，将使用默认后缀"
+    fi
+    if [[ -n "$PARSED_TIMESTAMP" ]]; then
+      echo ">>> 解析到编译时间戳: $PARSED_TIMESTAMP"
+      export KBUILD_BUILD_TIMESTAMP="$PARSED_TIMESTAMP"
+    else
+      echo ">>> 未解析到编译时间戳，将使用编译时刻系统时间"
+    fi
   else
-    echo ">>> 未能解析出内核后缀，将使用默认后缀"
+    echo ">>> 未输入 uname -a，将使用默认后缀与编译时间"
   fi
-  if [[ -n "$PARSED_TIMESTAMP" ]]; then
-    echo ">>> 解析到编译时间戳: $PARSED_TIMESTAMP"
-    export KBUILD_BUILD_TIMESTAMP="$PARSED_TIMESTAMP"
-  else
-    echo ">>> 未能解析出编译时间戳，将使用编译时刻系统时间"
-  fi
+  CUSTOM_SUFFIX=${PARSED_SUFFIX:-android14-11-o-gca13bffobf09}
+}
+
+ask_config() {
+  echo ">>> 逐项设置自定义选项..."
+  read -p "直接粘贴官方内核 uname -a 输出(留空则使用默认后缀 android14-11-o-gca13bffobf09 与编译时间): " UNAME_INPUT
+  read -p "是否启用susfs？(y/n，默认：y): " APPLY_SUSFS
+  APPLY_SUSFS=${APPLY_SUSFS:-y}
+  read -p "是否启用 KPM？(y-启用 KpatchNext独立kpm实现, n-关闭kpm，默认：n): " USE_PATCH_LINUX
+  USE_PATCH_LINUX=${USE_PATCH_LINUX:-n}
+  read -p "KSU分支版本(r=BakaSU, y=SukiSU Ultra, n=KernelSU Next, k=KSU, l=lkm模式(无内置KSU), 默认：r): " KSU_BRANCH
+  KSU_BRANCH=${KSU_BRANCH:-r}
+  read -p "是否应用 lz4 1.10.0 & zstd 1.5.7 补丁？(y/n，默认：y): " APPLY_LZ4
+  APPLY_LZ4=${APPLY_LZ4:-y}
+  read -p "是否应用 lz4kd 补丁？(y/n，默认：n): " APPLY_LZ4KD
+  APPLY_LZ4KD=${APPLY_LZ4KD:-n}
+  read -p "是否启用网络功能增强优化配置？(y/n，默认：y): " APPLY_BETTERNET
+  APPLY_BETTERNET=${APPLY_BETTERNET:-y}
+  read -p "是否添加 BBR 等一系列拥塞控制算法？(y添加/n禁用/d默认，默认：n): " APPLY_BBR
+  APPLY_BBR=${APPLY_BBR:-n}
+  read -p "是否添加 Droidspaces 容器支持？(n禁用/s标准/e扩展，默认：n): " APPLY_DROIDSPACES
+  APPLY_DROIDSPACES=${APPLY_DROIDSPACES:-n}
+  read -p "是否启用 Droidspaces 资源限制(y/n，默认：n): " APPLY_DROIDSPACES_LIMITS
+  APPLY_DROIDSPACES_LIMITS=${APPLY_DROIDSPACES_LIMITS:-n}
+  read -p "是否启用三星SSG IO调度器？(y/n，默认：y): " APPLY_SSG
+  APPLY_SSG=${APPLY_SSG:-y}
+  read -p "是否启用Re-Kernel？(y/n，默认：n): " APPLY_REKERNEL
+  APPLY_REKERNEL=${APPLY_REKERNEL:-n}
+  read -p "是否启用内核级基带保护？(y/n，默认：y): " APPLY_BBG
+  APPLY_BBG=${APPLY_BBG:-y}
+  read -p "是否应用 Unicode Bypass Fix 补丁(修复零字宽漏洞)？(y/n，默认：y): " APPLY_UNICODE_BYPASS_FIX
+  APPLY_UNICODE_BYPASS_FIX=${APPLY_UNICODE_BYPASS_FIX:-y}
+  read -p "是否应用杂项优化补丁(y/n，默认：y): " APPLY_MISC_OPT
+  APPLY_MISC_OPT=${APPLY_MISC_OPT:-y}
+  parse_uname
+}
+
+# 用单引号包裹配置值，便于手工编辑（值内的单引号用 '\'' 转义）
+quote_value() {
+  local v="$1"
+  v="${v//\'/\'\\\'\'}"
+  printf "'%s'" "$v"
+}
+
+save_config() {
+  {
+    printf '# builder_6.1.141.sh 自定义配置（脚本自动生成，可手动编辑）\n'
+    printf 'MANIFEST=%s\n' "$(quote_value "$MANIFEST")"
+    for var in UNAME_INPUT APPLY_SUSFS USE_PATCH_LINUX KSU_BRANCH APPLY_LZ4 APPLY_LZ4KD APPLY_BETTERNET APPLY_BBR APPLY_DROIDSPACES APPLY_DROIDSPACES_LIMITS APPLY_SSG APPLY_REKERNEL APPLY_BBG APPLY_UNICODE_BYPASS_FIX APPLY_MISC_OPT; do
+      printf '%s=%s\n' "$var" "$(quote_value "${!var}")"
+    done
+  } > "$CONFIG_FILE"
+  echo ">>> 自定义配置已保存到 $CONFIG_FILE"
+}
+
+load_config() {
+  # shellcheck disable=SC1090
+  source "$CONFIG_FILE"
+  MANIFEST=${MANIFEST:-oppo+oplus+realme}
+  parse_uname
+  echo ">>> 已加载自定义配置: $CONFIG_FILE"
+}
+
+if [[ "${1:-}" == "--reset" ]]; then
+  LOAD_CONFIG=n
+elif [[ -f "$CONFIG_FILE" ]]; then
+  read -p "检测到已有自定义配置 $CONFIG_FILE，是否加载？(y/n，默认：y): " LOAD_CONFIG
+  LOAD_CONFIG=${LOAD_CONFIG:-y}
 else
-  echo ">>> 未输入 uname -a，将使用默认后缀与编译时间"
+  LOAD_CONFIG=n
 fi
 
-CUSTOM_SUFFIX=${PARSED_SUFFIX:-android14-11-o-gca13bffobf09}
-read -p "是否启用susfs？(y/n，默认：y): " APPLY_SUSFS
-APPLY_SUSFS=${APPLY_SUSFS:-y}
-read -p "是否启用 KPM？(y-启用 KpatchNext独立kpm实现, n-关闭kpm，默认：n): " USE_PATCH_LINUX
-USE_PATCH_LINUX=${USE_PATCH_LINUX:-n}
-read -p "KSU分支版本(r=BakaSU, y=SukiSU Ultra, n=KernelSU Next, k=KSU, l=lkm模式(无内置KSU), 默认：r): " KSU_BRANCH
-KSU_BRANCH=${KSU_BRANCH:-r}
-read -p "是否应用 lz4 1.10.0 & zstd 1.5.7 补丁？(y/n，默认：y): " APPLY_LZ4
-APPLY_LZ4=${APPLY_LZ4:-y}
-read -p "是否应用 lz4kd 补丁？(y/n，默认：n): " APPLY_LZ4KD
-APPLY_LZ4KD=${APPLY_LZ4KD:-n}
-read -p "是否启用网络功能增强优化配置？(y/n，默认：y): " APPLY_BETTERNET
-APPLY_BETTERNET=${APPLY_BETTERNET:-y}
-read -p "是否添加 BBR 等一系列拥塞控制算法？(y添加/n禁用/d默认，默认：n): " APPLY_BBR
-APPLY_BBR=${APPLY_BBR:-n}
-read -p "是否添加 Droidspaces 容器支持？(n禁用/s标准/e扩展，默认：n): " APPLY_DROIDSPACES
-APPLY_DROIDSPACES=${APPLY_DROIDSPACES:-n}
-read -p "是否启用 Droidspaces 资源限制(CGROUP_PIDS + CFS_BANDWIDTH，默认：n): " APPLY_DROIDSPACES_LIMITS
-APPLY_DROIDSPACES_LIMITS=${APPLY_DROIDSPACES_LIMITS:-n}
-read -p "是否启用三星SSG IO调度器？(y/n，默认：y): " APPLY_SSG
-APPLY_SSG=${APPLY_SSG:-y}
-read -p "是否启用Re-Kernel？(y/n，默认：n): " APPLY_REKERNEL
-APPLY_REKERNEL=${APPLY_REKERNEL:-n}
-read -p "是否启用内核级基带保护？(y/n，默认：y): " APPLY_BBG
-APPLY_BBG=${APPLY_BBG:-y}
-read -p "是否应用 Unicode Bypass Fix 补丁(修复零字宽漏洞)？(y/n，默认：y): " APPLY_UNICODE_BYPASS_FIX
-APPLY_UNICODE_BYPASS_FIX=${APPLY_UNICODE_BYPASS_FIX:-y}
-read -p "是否应用杂项优化补丁(y/n，默认：y): " APPLY_MISC_OPT
-APPLY_MISC_OPT=${APPLY_MISC_OPT:-y}
+if [[ "$LOAD_CONFIG" == [yY] ]]; then
+  load_config
+else
+  ask_config
+  save_config
+fi
 
 if [[ "$KSU_BRANCH" == "y" || "$KSU_BRANCH" == "Y" ]]; then
   KSU_TYPE="SukiSU Ultra"
@@ -103,9 +152,6 @@ echo
 WORKDIR="$SCRIPT_DIR"
 cd "$WORKDIR"
 
-# ===== 安装构建依赖 =====
-echo ">>> 安装构建依赖..."
-
 # Function to run a command with sudo if not already root
 SU() {
     if [ "$(id -u)" -eq 0 ]; then
@@ -115,23 +161,74 @@ SU() {
     fi
 }
 
-SU apt-mark hold firefox && apt-mark hold libc-bin && apt-mark hold man-db
-SU rm -rf /var/lib/man-db/auto-update
-SU apt-get update
-SU apt-get install --no-install-recommends -y curl bison flex clang binutils dwarves git lld pahole zip perl make gcc python3 python-is-python3 bc libssl-dev libelf-dev cpio xz-utils tar unzip
-SU rm -rf ./llvm.sh && wget https://apt.llvm.org/llvm.sh && chmod +x llvm.sh
-SU ./llvm.sh 20 all
+# ===== 缓存与复用工具 =====
+CACHE_DIR="$SCRIPT_DIR/.build_cache"
+DEPS_MARKER="$CACHE_DIR/deps_llvm20_ready"
+mkdir -p "$CACHE_DIR"
 
-# ===== 初始化仓库 =====
+# clone_or_update <url> <dir> [branch] [clean_worktree]
+# 远端有更新或本地不存在时才重新 clone；remote_sha 查询失败时复用现有克隆
+clone_or_update() {
+  local url="$1" dir="$2" branch="${3:-}" clean_worktree="${4:-0}"
+  local remote_ref="HEAD" remote_sha="" local_sha=""
+  [[ -n "$branch" ]] && remote_ref="refs/heads/$branch"
+
+  if [[ -d "$dir/.git" ]]; then
+    remote_sha=$(git ls-remote "$url" "$remote_ref" 2>/dev/null | awk 'NR==1{print $1}')
+    local_sha=$(git -C "$dir" rev-parse HEAD 2>/dev/null || echo "")
+    if [[ -z "$remote_sha" || "$remote_sha" == "$local_sha" ]]; then
+      [[ -z "$remote_sha" ]] && echo ">>> 无法查询 $url 的更新，复用现有 $dir" || echo ">>> $dir 已是最新，复用现有克隆"
+      if [[ "$clean_worktree" == "1" ]]; then
+        git -C "$dir" checkout -- . || true
+        git -C "$dir" clean -fd -e out || true
+      fi
+      return 0
+    fi
+    echo ">>> $dir 检测到更新，重新克隆"
+    rm -rf "$dir"
+  fi
+
+  # 目录存在但不是有效 git 仓库（例如上次构建清掉了 .git）时先清理
+  if [[ -e "$dir" && ! -d "$dir/.git" ]]; then
+    rm -rf "$dir"
+  fi
+
+  if [[ -n "$branch" ]]; then
+    git clone --depth=1 -b "$branch" "$url" "$dir"
+  else
+    git clone --depth=1 "$url" "$dir"
+  fi
+}
+
+# ===== 安装构建依赖（已完成则跳过） =====
+if [[ "${FORCE_INSTALL_DEPS:-n}" == [yY] || ! -f "$DEPS_MARKER" ]]; then
+  echo ">>> 安装构建依赖..."
+  # 部分环境 firefox 是 snap 安装，apt-mark hold 会报“无候选版本”，忽略即可
+  for pkg in firefox libc-bin man-db; do
+    SU apt-mark hold "$pkg" || echo ">>> 无法 hold $pkg，已跳过"
+  done
+  SU rm -rf /var/lib/man-db/auto-update
+  SU apt-get update
+  SU apt-get install --no-install-recommends -y curl bison flex clang binutils dwarves git lld pahole zip perl make gcc python3 python-is-python3 bc libssl-dev libelf-dev cpio xz-utils tar unzip
+  rm -f ./llvm.sh
+  wget https://apt.llvm.org/llvm.sh
+  chmod +x llvm.sh
+  SU ./llvm.sh 20 all
+  touch "$DEPS_MARKER"
+else
+  echo ">>> 构建依赖已安装，跳过（强制重装：FORCE_INSTALL_DEPS=y）"
+fi
+
+# ===== 初始化/复用仓库（有更新才重新 clone） =====
 echo ">>> 初始化仓库..."
-rm -rf kernel_workspace
-mkdir kernel_workspace
+mkdir -p kernel_workspace
 cd kernel_workspace
-git clone --depth=1 https://github.com/cctv18/android_kernel_common_oneplus_sm8650 -b oneplus/sm8650_b_16.0.0_oneplus12_6.1.141 common
+
+clone_or_update https://github.com/cctv18/android_kernel_common_oneplus_sm8650 common oneplus/sm8650_b_16.0.0_oneplus12_6.1.141 1
 
 # ===== 克隆补丁仓库（统一补丁来源，避免逐个下载） =====
-echo ">>> 克隆补丁仓库..."
-git clone --depth=1 https://github.com/cxygek/oppo_oplus_realme_sm8650.git -b test patch_repo
+echo ">>> 初始化补丁仓库..."
+clone_or_update https://github.com/cxygek/oppo_oplus_realme_sm8650.git patch_repo custom
 PATCH_REPO="$WORKDIR/kernel_workspace/patch_repo"
 echo ">>> 初始化仓库完成"
 
@@ -182,8 +279,8 @@ fi
 cd "$WORKDIR/kernel_workspace"
 echo ">>> 应用 SUSFS&hook 补丁..."
 if [[ "$APPLY_SUSFS" == [yY] ]]; then
-  echo ">>> 克隆补丁仓库..."
-  git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b oki-android14-6.1
+  echo ">>> 初始化 susfs4ksu 补丁仓库..."
+  clone_or_update https://github.com/cctv18/susfs4oki.git susfs4ksu oki-android14-6.1
   cp "$PATCH_REPO/other_patch/69_hide_stuff.patch" ./common/69_hide_stuff.patch
   cp ./susfs4ksu/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch ./common/
   cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
@@ -220,9 +317,7 @@ fi
 # ===== 应用 LZ4KD 补丁 =====
 if [[ "$APPLY_LZ4KD" == "y" || "$APPLY_LZ4KD" == "Y" ]]; then
   echo ">>> 应用 LZ4KD 补丁..."
-  if [ ! -d "SukiSU_patch" ]; then
-    git clone --depth=1 https://github.com/ShirkNeko/SukiSU_patch.git
-  fi
+  clone_or_update https://github.com/ShirkNeko/SukiSU_patch.git SukiSU_patch
   cp -r ./SukiSU_patch/other/zram/lz4k/include/linux/* ./common/include/linux/
   cp -r ./SukiSU_patch/other/zram/lz4k/lib/* ./common/lib
   cp -r ./SukiSU_patch/other/zram/lz4k/crypto/* ./common/crypto
@@ -461,7 +556,49 @@ sed -i 's/check_defconfig//' ./common/build.config.gki
 # ===== 编译内核 =====
 echo ">>> 开始编译内核..."
 cd common
-make -j$(nproc --all) LLVM=-20 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnuabeihf- CC=clang LD=ld.lld HOSTCC=clang HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig all
+
+BUILD_LOG="$WORKDIR/kernel_workspace/build.log"
+STEP_EST="$WORKDIR/kernel_workspace/.build_step_estimate"
+TOTAL_STEPS=$(cat "$STEP_EST" 2>/dev/null || echo 0)
+[[ "$TOTAL_STEPS" =~ ^[0-9]+$ ]] || TOTAL_STEPS=0
+if [[ "$TOTAL_STEPS" -gt 0 ]]; then
+  echo ">>> 参考上次编译：约 $TOTAL_STEPS 个编译步骤"
+else
+  echo ">>> 首次编译：按步骤计数，完成后记录总数供下次显示百分比"
+fi
+
+echo ">>> 编译输出写入 $BUILD_LOG（终端仅显示进度；VERBOSE_BUILD=y 可实时输出）"
+make -j$(nproc --all) LLVM=-20 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnuabeihf- CC=clang LD=ld.lld HOSTCC=clang HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig all 2>&1 | tee "$BUILD_LOG" | awk -v total="$TOTAL_STEPS" -v tmp="$STEP_EST.tmp" -v verbose="${VERBOSE_BUILD:-n}" '
+  /^[[:space:]]+[A-Z][A-Z0-9_]*[[:space:]]+/ { step++ }
+  {
+    if (verbose == "y" || verbose == "Y") print
+    if (step > 0 && (step == 1 || step % 20 == 0)) {
+      if (total > 0) {
+        pct = int(step * 100 / total)
+        if (pct > 100) pct = 100
+        bar = ""
+        for (i = 0; i < 20; i++) bar = bar (i < pct / 5 ? "#" : ".")
+        printf "\r\033[K>>> 编译进度 [%s] %d%% (%d/%d)", bar, pct, step, total
+      } else {
+        printf "\r\033[K>>> 编译进度: 已完成 %d 个步骤", step
+      }
+      fflush()
+    }
+  }
+  END {
+    print step + 0 > tmp
+    printf "\n"
+  }
+'
+build_rc=${PIPESTATUS[0]}
+if [[ "$build_rc" -ne 0 ]]; then
+  rm -f "$STEP_EST.tmp"
+  echo ">>> 内核编译失败！最后 60 行日志："
+  tail -n 60 "$BUILD_LOG"
+  echo ">>> 完整日志: $BUILD_LOG"
+  exit 1
+fi
+mv "$STEP_EST.tmp" "$STEP_EST"
 echo ">>> 内核编译成功！"
 
 # ===== 选择使用 patch_linux (KPM补丁)=====
@@ -480,11 +617,9 @@ fi
 
 # ===== 克隆并打包 AnyKernel3 =====
 cd "$WORKDIR/kernel_workspace"
-echo ">>> 克隆 AnyKernel3 项目..."
-git clone https://github.com/cctv18/AnyKernel3 --depth=1
-
-echo ">>> 清理 AnyKernel3 Git 信息..."
-rm -rf ./AnyKernel3/.git
+echo ">>> 初始化 AnyKernel3 项目..."
+clone_or_update https://github.com/cctv18/AnyKernel3 AnyKernel3
+# 保留 .git 以便后续复用；zip -r ./* 不会打包隐藏目录
 
 echo ">>> 拷贝内核镜像到 AnyKernel3 目录..."
 cp "$OUT_DIR/Image" ./AnyKernel3/

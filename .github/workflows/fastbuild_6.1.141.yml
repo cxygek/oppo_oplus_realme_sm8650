@@ -79,7 +79,7 @@ on:
           - 'standard'
           - 'extend'
       droidspaces_resource_limits_enable:
-        description: '是否启用 Droidspaces 资源限制(CONFIG_CGROUP_PIDS + CONFIG_CFS_BANDWIDTH，需配套 KABI 补丁;默认关闭)'
+        description: '是否启用 Droidspaces 资源限制(PID限制和CPU限制;默认关闭)'
         required: true
         type: boolean
         default: 'false'
@@ -196,7 +196,7 @@ jobs:
           rm -rf build-tools.zip &
 
           echo "正在克隆补丁仓库..." &&
-          git clone --depth=1 https://github.com/cxygek/oppo_oplus_realme_sm8650.git -b test patch_repo &&
+          git clone --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" -b "$GITHUB_REF_NAME" patch_repo &&
           echo "补丁仓库克隆完成!" &
 
           wait
