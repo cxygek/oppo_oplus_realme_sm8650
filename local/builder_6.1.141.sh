@@ -5,6 +5,10 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
+# ===== 固定编译用户/主机（与 yml 保持一致，可用环境变量覆盖） =====
+export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-build-user}"
+export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-build-host}"
+
 # ===== 设置自定义参数 =====
 echo "===== 欧加真SM8650通用6.1.141 A15 OKI内核本地编译脚本 By Coolapk@cctv18 ====="
 echo ">>> 读取用户配置..."
