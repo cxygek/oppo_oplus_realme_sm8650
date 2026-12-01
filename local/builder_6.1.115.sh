@@ -17,10 +17,8 @@ read -p "是否启用 KPM？(y-启用 KpatchNext独立kpm实现, n-关闭kpm，�
 USE_PATCH_LINUX=${USE_PATCH_LINUX:-n}
 read -p "KSU分支版本(r=BakaSU, y=SukiSU Ultra, n=KernelSU Next, k=KSU, l=lkm模式(无内置KSU), 默认：r): " KSU_BRANCH
 KSU_BRANCH=${KSU_BRANCH:-r}
-read -p "是否应用 lz4 1.10.0 & zstd 1.5.7 补丁？(y/n，默认：y): " APPLY_LZ4
+read -p "是否应用 lz4 1.11.1 & zstd 1.6.0 补丁？(y/n，默认：y): " APPLY_LZ4
 APPLY_LZ4=${APPLY_LZ4:-y}
-read -p "是否应用 lz4kd 补丁？(y/n，默认：n): " APPLY_LZ4KD
-APPLY_LZ4KD=${APPLY_LZ4KD:-n}
 read -p "是否启用网络功能增强优化配置？(y/n，默认：n): " APPLY_BETTERNET
 APPLY_BETTERNET=${APPLY_BETTERNET:-n}
 read -p "是否添加 BBR 等一系列拥塞控制算法？(y添加/n禁用/d默认，默认：n): " APPLY_BBR
@@ -54,7 +52,6 @@ echo "KSU分支版本: $KSU_TYPE"
 echo "启用susfs: $APPLY_SUSFS"
 echo "启用 KPM: $USE_PATCH_LINUX"
 echo "应用 lz4&zstd 补丁: $APPLY_LZ4"
-echo "应用 lz4kd 补丁: $APPLY_LZ4KD"
 echo "应用网络功能增强优化配置: $APPLY_BETTERNET"
 echo "应用 BBR 等算法: $APPLY_BBR"
 echo "应用 Droidspaces 容器支持: $APPLY_DROIDSPACES"
@@ -164,10 +161,9 @@ cd "$WORKDIR/kernel_workspace"
 
 # ===== 应用 LZ4 & ZSTD 补丁 =====
 if [[ "$APPLY_LZ4" == "y" || "$APPLY_LZ4" == "Y" ]]; then
-  echo ">>> 正在添加lz4 1.10.0 & zstd 1.5.7补丁..."
+  echo ">>> 正在添加lz4 1.11.1 & zstd 1.6.0补丁..."
   git clone --depth=1 https://github.com/cctv18/oppo_oplus_realme_sm8650.git
   cp ./oppo_oplus_realme_sm8650/zram_patch/001-lz4.patch ./common/
-  cp ./oppo_oplus_realme_sm8650/zram_patch/lz4armv8.S ./common/lib
   cp ./oppo_oplus_realme_sm8650/zram_patch/002-zstd.patch ./common/
   cd "$WORKDIR/kernel_workspace/common"
   git apply -p1 < 001-lz4.patch || true
@@ -175,24 +171,6 @@ if [[ "$APPLY_LZ4" == "y" || "$APPLY_LZ4" == "Y" ]]; then
   cd "$WORKDIR/kernel_workspace"
 else
   echo ">>> 跳过 LZ4&ZSTD 补丁..."
-  cd "$WORKDIR/kernel_workspace"
-fi
-
-# ===== 应用 LZ4KD 补丁 =====
-if [[ "$APPLY_LZ4KD" == "y" || "$APPLY_LZ4KD" == "Y" ]]; then
-  echo ">>> 应用 LZ4KD 补丁..."
-  if [ ! -d "SukiSU_patch" ]; then
-    git clone --depth=1 https://github.com/ShirkNeko/SukiSU_patch.git
-  fi
-  cp -r ./SukiSU_patch/other/zram/lz4k/include/linux/* ./common/include/linux/
-  cp -r ./SukiSU_patch/other/zram/lz4k/lib/* ./common/lib
-  cp -r ./SukiSU_patch/other/zram/lz4k/crypto/* ./common/crypto
-  cp ./SukiSU_patch/other/zram/zram_patch/6.1/lz4kd.patch ./common/
-  cd "$WORKDIR/kernel_workspace/common"
-  patch -p1 -F 3 < lz4kd.patch || true
-  cd "$WORKDIR/kernel_workspace"
-else
-  echo ">>> 跳过 LZ4KD 补丁..."
   cd "$WORKDIR/kernel_workspace"
 fi
 
@@ -235,18 +213,6 @@ cd common
 wget https://github.com/cctv18/oppo_oplus_realme_sm8650/raw/refs/heads/main/other_patch/cve-2026-43499-rtmutex-6.1.patch
 patch -p1 -F 3 < cve-2026-43499-rtmutex-6.1.patch
 cd ..
-
-# 仅在启用了 LZ4KD 补丁时添加相关算法支持
-if [[ "$APPLY_LZ4KD" == "y" || "$APPLY_LZ4KD" == "Y" ]]; then
-  cat >> "$DEFCONFIG_FILE" <<EOF
-CONFIG_ZSMALLOC=y
-CONFIG_CRYPTO_LZ4HC=y
-CONFIG_CRYPTO_LZ4K=y
-CONFIG_CRYPTO_LZ4KD=y
-CONFIG_CRYPTO_842=y
-EOF
-
-fi
 
 # ===== 启用网络功能增强优化配置 =====
 if [[ "$APPLY_BETTERNET" == "y" || "$APPLY_BETTERNET" == "Y" ]]; then
@@ -403,11 +369,6 @@ cp "$OUT_DIR/Image" ./AnyKernel3/
 echo ">>> 进入 AnyKernel3 目录并打包 zip..."
 cd "$WORKDIR/kernel_workspace/AnyKernel3"
 
-# ===== 如果启用 lz4kd，则下载 zram.zip 并放入当前目录 =====
-if [[ "$APPLY_LZ4KD" == "y" || "$APPLY_LZ4KD" == "Y" ]]; then
-  wget https://raw.githubusercontent.com/cctv18/oppo_oplus_realme_sm8650/refs/heads/main/zram.zip
-fi
-
 if [[ "$USE_PATCH_LINUX" == [yY] ]]; then
   wget https://github.com/cctv18/KPatch-Next/releases/latest/download/kpn.zip
 fi
@@ -417,9 +378,6 @@ ZIP_NAME="Anykernel3-${MANIFEST}"
 
 if [[ "$APPLY_SUSFS" == "y" || "$APPLY_SUSFS" == "Y" ]]; then
   ZIP_NAME="${ZIP_NAME}-susfs"
-fi
-if [[ "$APPLY_LZ4KD" == "y" || "$APPLY_LZ4KD" == "Y" ]]; then
-  ZIP_NAME="${ZIP_NAME}-lz4kd"
 fi
 if [[ "$APPLY_LZ4" == "y" || "$APPLY_LZ4" == "Y" ]]; then
   ZIP_NAME="${ZIP_NAME}-lz4-zstd"
@@ -445,7 +403,7 @@ fi
 
 ZIP_NAME="${ZIP_NAME}-v$(date +%Y%m%d).zip"
 
-# ===== 打包 ZIP 文件，包括 zram.zip（如果存在） =====
+# ===== 打包 ZIP 文件 =====
 echo ">>> 打包文件: $ZIP_NAME"
 zip -r "../$ZIP_NAME" ./*
 
