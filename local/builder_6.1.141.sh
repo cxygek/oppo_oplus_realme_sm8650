@@ -5,6 +5,15 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
+# ===== 缓存与复用工具 =====
+CACHE_DIR="$SCRIPT_DIR/.build_cache"
+DEPS_MARKER="$CACHE_DIR/deps_llvm20_ready"
+CCACHE_DIR="${CCACHE_DIR:-$CACHE_DIR/ccache}"
+mkdir -p "$CACHE_DIR" "$CCACHE_DIR"
+export CCACHE_DIR
+export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-20G}"
+export CCACHE_COMPRESS="${CCACHE_COMPRESS:-1}"
+
 # ===== 固定编译用户/主机（与 yml 保持一致，可用环境变量覆盖） =====
 export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-build-user}"
 export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-build-host}"
@@ -51,10 +60,8 @@ ask_config() {
   USE_PATCH_LINUX=${USE_PATCH_LINUX:-n}
   read -p "KSU分支版本(r=BakaSU, y=SukiSU Ultra, n=KernelSU Next, k=KSU, l=lkm模式(无内置KSU), 默认：r): " KSU_BRANCH
   KSU_BRANCH=${KSU_BRANCH:-r}
-  read -p "是否应用 lz4 1.10.0 & zstd 1.5.7 补丁？(y/n，默认：y): " APPLY_LZ4
+  read -p "是否应用 lz4 1.11.1 & zstd 1.6.0 补丁？(y/n，默认：y): " APPLY_LZ4
   APPLY_LZ4=${APPLY_LZ4:-y}
-  read -p "是否应用 lz4kd 补丁？(y/n，默认：n): " APPLY_LZ4KD
-  APPLY_LZ4KD=${APPLY_LZ4KD:-n}
   read -p "是否启用网络功能增强优化配置？(y/n，默认：y): " APPLY_BETTERNET
   APPLY_BETTERNET=${APPLY_BETTERNET:-y}
   read -p "是否添加 BBR 等一系列拥塞控制算法？(y添加/n禁用/d默认，默认：n): " APPLY_BBR
@@ -73,6 +80,8 @@ ask_config() {
   APPLY_UNICODE_BYPASS_FIX=${APPLY_UNICODE_BYPASS_FIX:-y}
   read -p "是否应用杂项优化补丁(y/n，默认：y): " APPLY_MISC_OPT
   APPLY_MISC_OPT=${APPLY_MISC_OPT:-y}
+  read -p "是否启用 ccache 编译缓存？(y/n，默认：y): " USE_CCACHE
+  USE_CCACHE=${USE_CCACHE:-y}
   parse_uname
 }
 
@@ -87,7 +96,7 @@ save_config() {
   {
     printf '# builder_6.1.141.sh 自定义配置（脚本自动生成，可手动编辑）\n'
     printf 'MANIFEST=%s\n' "$(quote_value "$MANIFEST")"
-    for var in UNAME_INPUT APPLY_SUSFS USE_PATCH_LINUX KSU_BRANCH APPLY_LZ4 APPLY_LZ4KD APPLY_BETTERNET APPLY_BBR APPLY_DROIDSPACES APPLY_DROIDSPACES_LIMITS APPLY_SSG APPLY_REKERNEL APPLY_BBG APPLY_UNICODE_BYPASS_FIX APPLY_MISC_OPT; do
+    for var in UNAME_INPUT APPLY_SUSFS USE_PATCH_LINUX KSU_BRANCH APPLY_LZ4 APPLY_BETTERNET APPLY_BBR APPLY_DROIDSPACES APPLY_DROIDSPACES_LIMITS APPLY_SSG APPLY_REKERNEL APPLY_BBG APPLY_UNICODE_BYPASS_FIX APPLY_MISC_OPT USE_CCACHE; do
       printf '%s=%s\n' "$var" "$(quote_value "${!var}")"
     done
   } > "$CONFIG_FILE"
@@ -117,6 +126,8 @@ else
   ask_config
   save_config
 fi
+# 兼容旧配置文件：未写 USE_CCACHE 时默认开启
+USE_CCACHE=${USE_CCACHE:-y}
 
 if [[ "$KSU_BRANCH" == "y" || "$KSU_BRANCH" == "Y" ]]; then
   KSU_TYPE="SukiSU Ultra"
@@ -139,7 +150,6 @@ echo "KSU分支版本: $KSU_TYPE"
 echo "启用susfs: $APPLY_SUSFS"
 echo "启用 KPM: $USE_PATCH_LINUX"
 echo "应用 lz4&zstd 补丁: $APPLY_LZ4"
-echo "应用 lz4kd 补丁: $APPLY_LZ4KD"
 echo "应用网络功能增强优化配置: $APPLY_BETTERNET"
 echo "应用 BBR 等算法: $APPLY_BBR"
 echo "应用 Droidspaces 容器支持: $APPLY_DROIDSPACES"
@@ -149,6 +159,7 @@ echo "启用Re-Kernel: $APPLY_REKERNEL"
 echo "启用内核级基带保护: $APPLY_BBG"
 echo "应用 Unicode Bypass Fix: $APPLY_UNICODE_BYPASS_FIX"
 echo "应用杂项优化补丁: $APPLY_MISC_OPT"
+echo "启用 ccache 缓存: $USE_CCACHE（目录 $CCACHE_DIR）"
 echo "===================="
 echo
 
@@ -165,31 +176,60 @@ SU() {
     fi
 }
 
-# ===== 缓存与复用工具 =====
-CACHE_DIR="$SCRIPT_DIR/.build_cache"
-DEPS_MARKER="$CACHE_DIR/deps_llvm20_ready"
-mkdir -p "$CACHE_DIR"
+# 全局复用策略：CHECK_UPDATES=1 时才查询远端；INTERACTIVE_UPDATES=1 时逐个仓库询问
+CHECK_UPDATES=1
+INTERACTIVE_UPDATES=0
+SKIP_DEPS=0
+
+is_valid_repo() {
+  [[ -d "$1/.git" ]] && git -C "$1" rev-parse HEAD >/dev/null 2>&1
+}
 
 # clone_or_update <url> <dir> [branch] [clean_worktree]
-# 远端有更新或本地不存在时才重新 clone；remote_sha 查询失败时复用现有克隆
 clone_or_update() {
   local url="$1" dir="$2" branch="${3:-}" clean_worktree="${4:-0}"
-  local remote_ref="HEAD" remote_sha="" local_sha=""
+  local remote_ref="HEAD" remote_sha="" local_sha="" ans=""
+
   [[ -n "$branch" ]] && remote_ref="refs/heads/$branch"
 
   if [[ -d "$dir/.git" ]]; then
-    remote_sha=$(git ls-remote "$url" "$remote_ref" 2>/dev/null | awk 'NR==1{print $1}')
     local_sha=$(git -C "$dir" rev-parse HEAD 2>/dev/null || echo "")
-    if [[ -z "$remote_sha" || "$remote_sha" == "$local_sha" ]]; then
-      [[ -z "$remote_sha" ]] && echo ">>> 无法查询 $url 的更新，复用现有 $dir" || echo ">>> $dir 已是最新，复用现有克隆"
-      if [[ "$clean_worktree" == "1" ]]; then
-        git -C "$dir" checkout -- . || true
-        git -C "$dir" clean -fd -e out || true
+    if [[ -z "$local_sha" ]]; then
+      echo ">>> $dir 不是有效 git 仓库，重新克隆"
+      rm -rf "$dir"
+    else
+      if [[ "$CHECK_UPDATES" == "1" ]]; then
+        remote_sha=$(git ls-remote "$url" "$remote_ref" 2>/dev/null | awk 'NR==1{print $1}')
+      else
+        echo ">>> 跳过 $dir 更新检查，复用现有克隆"
+        remote_sha="$local_sha"
       fi
-      return 0
+
+      if [[ -z "$remote_sha" || "$remote_sha" == "$local_sha" ]]; then
+        [[ -z "$remote_sha" ]] && echo ">>> 无法查询 $url 的更新，复用现有 $dir" || echo ">>> $dir 已是最新，复用现有克隆"
+        if [[ "$clean_worktree" == "1" ]]; then
+          git -C "$dir" checkout -- . || true
+          git -C "$dir" clean -fd -e out || true
+        fi
+        return 0
+      fi
+
+      # 该仓库有更新；交互模式下逐个询问，而不是一起更新
+      if [[ "$INTERACTIVE_UPDATES" == "1" ]]; then
+        read -p "检测到 $dir 有更新，是否更新？(y/n，默认：y): " ans
+        ans=${ans:-y}
+        if [[ "$ans" != [yY] ]]; then
+          echo ">>> 已跳过 $dir 更新"
+          if [[ "$clean_worktree" == "1" ]]; then
+            git -C "$dir" checkout -- . || true
+            git -C "$dir" clean -fd -e out || true
+          fi
+          return 0
+        fi
+      fi
+      echo ">>> $dir 检测到更新，重新克隆"
+      rm -rf "$dir"
     fi
-    echo ">>> $dir 检测到更新，重新克隆"
-    rm -rf "$dir"
   fi
 
   # 目录存在但不是有效 git 仓库（例如上次构建清掉了 .git）时先清理
@@ -204,8 +244,49 @@ clone_or_update() {
   fi
 }
 
-# ===== 安装构建依赖（已完成则跳过） =====
-if [[ "${FORCE_INSTALL_DEPS:-n}" == [yY] || ! -f "$DEPS_MARKER" ]]; then
+# ===== 首次运行 / 后续运行策略 =====
+HAS_VALID_DEPS=0
+if [[ -f "$DEPS_MARKER" ]] && command -v clang-20 >/dev/null 2>&1; then
+  HAS_VALID_DEPS=1
+fi
+HAS_VALID_SOURCES=0
+if is_valid_repo "$WORKDIR/kernel_workspace/common" && is_valid_repo "$WORKDIR/kernel_workspace/patch_repo"; then
+  HAS_VALID_SOURCES=1
+fi
+
+if [[ "$HAS_VALID_DEPS" == "1" && "$HAS_VALID_SOURCES" == "1" ]]; then
+  echo ">>> 检测到已有有效依赖和源码"
+  read -p "是否检查源码更新？(y/n，默认：n): " CHECK_ANS
+  CHECK_ANS=${CHECK_ANS:-n}
+  if [[ "$CHECK_ANS" == [yY] ]]; then
+    CHECK_UPDATES=1
+    INTERACTIVE_UPDATES=1
+  else
+    CHECK_UPDATES=0
+    INTERACTIVE_UPDATES=0
+  fi
+
+  if [[ "${FORCE_INSTALL_DEPS:-n}" == [yY] ]]; then
+    SKIP_DEPS=0
+    echo ">>> FORCE_INSTALL_DEPS=y，强制重装依赖"
+  else
+    read -p "是否跳过依赖安装？(y/n，默认：y): " SKIP_ANS
+    SKIP_ANS=${SKIP_ANS:-y}
+    if [[ "$SKIP_ANS" == [yY] ]]; then
+      SKIP_DEPS=1
+    else
+      SKIP_DEPS=0
+    fi
+  fi
+else
+  echo ">>> 首次运行或依赖/源码不完整：自动安装依赖并同步源码"
+  SKIP_DEPS=0
+  CHECK_UPDATES=1
+  INTERACTIVE_UPDATES=0
+fi
+
+# ===== 安装构建依赖 =====
+if [[ "$SKIP_DEPS" == "0" ]]; then
   echo ">>> 安装构建依赖..."
   # 部分环境 firefox 是 snap 安装，apt-mark hold 会报“无候选版本”，忽略即可
   for pkg in firefox libc-bin man-db; do
@@ -213,14 +294,14 @@ if [[ "${FORCE_INSTALL_DEPS:-n}" == [yY] || ! -f "$DEPS_MARKER" ]]; then
   done
   SU rm -rf /var/lib/man-db/auto-update
   SU apt-get update
-  SU apt-get install --no-install-recommends -y curl bison flex clang binutils dwarves git lld pahole zip perl make gcc python3 python-is-python3 bc libssl-dev libelf-dev cpio xz-utils tar unzip
+  SU apt-get install --no-install-recommends -y curl bison flex clang binutils dwarves git lld ccache pahole zip perl make gcc python3 python-is-python3 bc libssl-dev libelf-dev cpio xz-utils tar unzip
   rm -f ./llvm.sh
   wget https://apt.llvm.org/llvm.sh
   chmod +x llvm.sh
   SU ./llvm.sh 20 all
   touch "$DEPS_MARKER"
 else
-  echo ">>> 构建依赖已安装，跳过（强制重装：FORCE_INSTALL_DEPS=y）"
+  echo ">>> 已跳过依赖安装"
 fi
 
 # ===== 初始化/复用仓库（有更新才重新 clone） =====
@@ -305,9 +386,8 @@ cd "$WORKDIR/kernel_workspace"
 
 # ===== 应用 LZ4 & ZSTD 补丁 =====
 if [[ "$APPLY_LZ4" == "y" || "$APPLY_LZ4" == "Y" ]]; then
-  echo ">>> 正在添加lz4 1.10.0 & zstd 1.5.7补丁..."
+  echo ">>> 正在添加lz4 1.11.1 & zstd 1.6.0补丁..."
   cp "$PATCH_REPO/zram_patch/001-lz4.patch" ./common/
-  cp "$PATCH_REPO/zram_patch/lz4armv8.S" ./common/lib
   cp "$PATCH_REPO/zram_patch/002-zstd.patch" ./common/
   cd "$WORKDIR/kernel_workspace/common"
   git apply -p1 < 001-lz4.patch || true
@@ -315,22 +395,6 @@ if [[ "$APPLY_LZ4" == "y" || "$APPLY_LZ4" == "Y" ]]; then
   cd "$WORKDIR/kernel_workspace"
 else
   echo ">>> 跳过 LZ4&ZSTD 补丁..."
-  cd "$WORKDIR/kernel_workspace"
-fi
-
-# ===== 应用 LZ4KD 补丁 =====
-if [[ "$APPLY_LZ4KD" == "y" || "$APPLY_LZ4KD" == "Y" ]]; then
-  echo ">>> 应用 LZ4KD 补丁..."
-  clone_or_update https://github.com/ShirkNeko/SukiSU_patch.git SukiSU_patch
-  cp -r ./SukiSU_patch/other/zram/lz4k/include/linux/* ./common/include/linux/
-  cp -r ./SukiSU_patch/other/zram/lz4k/lib/* ./common/lib
-  cp -r ./SukiSU_patch/other/zram/lz4k/crypto/* ./common/crypto
-  cp ./SukiSU_patch/other/zram/zram_patch/6.1/lz4kd.patch ./common/
-  cd "$WORKDIR/kernel_workspace/common"
-  patch -p1 -F 3 < lz4kd.patch || true
-  cd "$WORKDIR/kernel_workspace"
-else
-  echo ">>> 跳过 LZ4KD 补丁..."
   cd "$WORKDIR/kernel_workspace"
 fi
 
@@ -410,18 +474,6 @@ if [[ "$APPLY_MISC_OPT" == [yY] ]]; then
     patch -p1 -F 3 < "$p" || echo "警告: $p 应用失败，已跳过"
   done
   cd ..
-fi
-
-# 仅在启用了 LZ4KD 补丁时添加相关算法支持
-if [[ "$APPLY_LZ4KD" == "y" || "$APPLY_LZ4KD" == "Y" ]]; then
-  cat >> "$DEFCONFIG_FILE" <<EOF
-CONFIG_ZSMALLOC=y
-CONFIG_CRYPTO_LZ4HC=y
-CONFIG_CRYPTO_LZ4K=y
-CONFIG_CRYPTO_LZ4KD=y
-CONFIG_CRYPTO_842=y
-EOF
-
 fi
 
 # ===== 启用网络功能增强优化配置 =====
@@ -572,8 +624,21 @@ else
   echo ">>> 首次编译：按步骤计数，完成后记录总数供下次显示百分比"
 fi
 
+if [[ "$USE_CCACHE" == [yY] ]]; then
+  if ! command -v ccache >/dev/null 2>&1; then
+    echo ">>> 未找到 ccache，正在安装..."
+    SU apt-get install --no-install-recommends -y ccache
+  fi
+  CC_BIN="ccache clang"
+  HOSTCC_BIN="ccache clang"
+  echo ">>> ccache 已启用，缓存目录: $CCACHE_DIR"
+else
+  CC_BIN="clang"
+  HOSTCC_BIN="clang"
+fi
+
 echo ">>> 编译输出写入 $BUILD_LOG（终端仅显示进度；VERBOSE_BUILD=y 可实时输出）"
-make -j$(nproc --all) LLVM=-20 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnuabeihf- CC=clang LD=ld.lld HOSTCC=clang HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig all 2>&1 | tee "$BUILD_LOG" | awk -v total="$TOTAL_STEPS" -v tmp="$STEP_EST.tmp" -v verbose="${VERBOSE_BUILD:-n}" '
+make -j$(nproc --all) LLVM=-20 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnuabeihf- CC="$CC_BIN" LD=ld.lld HOSTCC="$HOSTCC_BIN" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig all 2>&1 | tee "$BUILD_LOG" | awk -v total="$TOTAL_STEPS" -v tmp="$STEP_EST.tmp" -v verbose="${VERBOSE_BUILD:-n}" '
   /^[[:space:]]+[A-Z][A-Z0-9_]*[[:space:]]+/ { step++ }
   {
     if (verbose == "y" || verbose == "Y") print
@@ -605,6 +670,10 @@ if [[ "$build_rc" -ne 0 ]]; then
 fi
 mv "$STEP_EST.tmp" "$STEP_EST"
 echo ">>> 内核编译成功！"
+if [[ "$USE_CCACHE" == [yY] ]]; then
+  echo ">>> ccache 统计："
+  ccache -s | head -12
+fi
 
 # ===== 选择使用 patch_linux (KPM补丁)=====
 OUT_DIR="$WORKDIR/kernel_workspace/common/out/arch/arm64/boot"
@@ -632,11 +701,6 @@ cp "$OUT_DIR/Image" ./AnyKernel3/
 echo ">>> 进入 AnyKernel3 目录并打包 zip..."
 cd "$WORKDIR/kernel_workspace/AnyKernel3"
 
-# ===== 如果启用 lz4kd，则下载 zram.zip 并放入当前目录 =====
-if [[ "$APPLY_LZ4KD" == "y" || "$APPLY_LZ4KD" == "Y" ]]; then
-  cp "$PATCH_REPO/zram.zip" ./zram.zip
-fi
-
 if [[ "$USE_PATCH_LINUX" == [yY] ]]; then
   wget https://github.com/cctv18/KPatch-Next/releases/latest/download/kpn.zip
 fi
@@ -646,9 +710,6 @@ ZIP_NAME="Anykernel3-${MANIFEST}"
 
 if [[ "$APPLY_SUSFS" == "y" || "$APPLY_SUSFS" == "Y" ]]; then
   ZIP_NAME="${ZIP_NAME}-susfs"
-fi
-if [[ "$APPLY_LZ4KD" == "y" || "$APPLY_LZ4KD" == "Y" ]]; then
-  ZIP_NAME="${ZIP_NAME}-lz4kd"
 fi
 if [[ "$APPLY_LZ4" == "y" || "$APPLY_LZ4" == "Y" ]]; then
   ZIP_NAME="${ZIP_NAME}-lz4-zstd"
@@ -683,7 +744,7 @@ fi
 
 ZIP_NAME="${ZIP_NAME}-v$(date +%Y%m%d).zip"
 
-# ===== 打包 ZIP 文件，包括 zram.zip（如果存在） =====
+# ===== 打包 ZIP 文件 =====
 echo ">>> 打包文件: $ZIP_NAME"
 zip -r "../$ZIP_NAME" ./*
 
