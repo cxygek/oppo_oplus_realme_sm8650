@@ -18,6 +18,9 @@ export CCACHE_COMPRESS="${CCACHE_COMPRESS:-1}"
 export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-build-user}"
 export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-build-host}"
 
+# ===== 开启“屏蔽调试模块”时写入 CONFIG_DEBLOAT_VENDOR_MODULES 的模块列表 =====
+DEBLOAT_MODULES="kernelsu,oplus_security_guard,oplus_qr_scan,oplus_score,oplus_vip_task,oplus_dns_cache,oplus_network_linkpower_module,oplus_data_module,oplus_secure_harden,oplus_security_keventupload,oplus_secure_guard_new,oplus_secure_guard,coresight_tpda,coresight_tgu,coresight_trace_noc,coresight_cti,coresight_qmi,coresight_dummy,coresight_remote_etm,coresight_tpdm,coresight_uetm,coresight_stm,coresight_tmc_sec,f_fs_ipc_log,qcom_iommu_debug,qti_battery_debug,rdbg,stm_heartbeat,stm_p_ost,stm_core,stm_ftrace,stm_console,spmi_pmic_arb_debug"
+
 # ===== 设置自定义参数 =====
 echo "===== 欧加真SM8650通用6.1.141 A15 OKI内核本地编译脚本 By Coolapk@cctv18 ====="
 echo ">>> 读取用户配置..."
@@ -80,6 +83,8 @@ ask_config() {
   APPLY_UNICODE_BYPASS_FIX=${APPLY_UNICODE_BYPASS_FIX:-y}
   read -p "是否应用杂项优化补丁(y/n，默认：y): " APPLY_MISC_OPT
   APPLY_MISC_OPT=${APPLY_MISC_OPT:-y}
+  read -p "是否屏蔽调试模块（security/网络增强/CoreSight/STM 等 33 个模块）？(y/n，默认：n): " BLOCK_DEBUG_MODULES
+  BLOCK_DEBUG_MODULES=${BLOCK_DEBUG_MODULES:-n}
   read -p "是否启用 ccache 编译缓存？(y/n，默认：y): " USE_CCACHE
   USE_CCACHE=${USE_CCACHE:-y}
   parse_uname
@@ -96,7 +101,7 @@ save_config() {
   {
     printf '# builder_6.1.141.sh 自定义配置（脚本自动生成，可手动编辑）\n'
     printf 'MANIFEST=%s\n' "$(quote_value "$MANIFEST")"
-    for var in UNAME_INPUT APPLY_SUSFS USE_PATCH_LINUX KSU_BRANCH APPLY_LZ4 APPLY_BETTERNET APPLY_BBR APPLY_DROIDSPACES APPLY_DROIDSPACES_LIMITS APPLY_SSG APPLY_REKERNEL APPLY_BBG APPLY_UNICODE_BYPASS_FIX APPLY_MISC_OPT USE_CCACHE; do
+    for var in UNAME_INPUT APPLY_SUSFS USE_PATCH_LINUX KSU_BRANCH APPLY_LZ4 APPLY_BETTERNET APPLY_BBR APPLY_DROIDSPACES APPLY_DROIDSPACES_LIMITS APPLY_SSG APPLY_REKERNEL APPLY_BBG APPLY_UNICODE_BYPASS_FIX APPLY_MISC_OPT BLOCK_DEBUG_MODULES USE_CCACHE; do
       printf '%s=%s\n' "$var" "$(quote_value "${!var}")"
     done
   } > "$CONFIG_FILE"
@@ -128,6 +133,8 @@ else
 fi
 # 兼容旧配置文件：未写 USE_CCACHE 时默认开启
 USE_CCACHE=${USE_CCACHE:-y}
+# 兼容旧配置文件：未写 BLOCK_DEBUG_MODULES 时默认关闭
+BLOCK_DEBUG_MODULES=${BLOCK_DEBUG_MODULES:-n}
 
 if [[ "$KSU_BRANCH" == "y" || "$KSU_BRANCH" == "Y" ]]; then
   KSU_TYPE="SukiSU Ultra"
@@ -159,6 +166,7 @@ echo "启用Re-Kernel: $APPLY_REKERNEL"
 echo "启用内核级基带保护: $APPLY_BBG"
 echo "应用 Unicode Bypass Fix: $APPLY_UNICODE_BYPASS_FIX"
 echo "应用杂项优化补丁: $APPLY_MISC_OPT"
+echo "屏蔽调试模块: $BLOCK_DEBUG_MODULES"
 echo "启用 ccache 缓存: $USE_CCACHE（目录 $CCACHE_DIR）"
 echo "===================="
 echo
@@ -398,6 +406,23 @@ else
   cd "$WORKDIR/kernel_workspace"
 fi
 
+# ===== 屏蔽指定 vendor 模块 =====
+if [[ "$BLOCK_DEBUG_MODULES" == [yY] ]]; then
+  echo ">>> 正在应用 vendor 模块屏蔽补丁..."
+  DEBLOAT_PATCH="$PATCH_REPO/other_patch/vendor_modules_blacklist_6.1.patch"
+  if [[ ! -f "$DEBLOAT_PATCH" ]]; then
+    echo ">>> 错误：未找到 $DEBLOAT_PATCH，请先同步 patch_repo"
+    exit 1
+  fi
+  cd ./common
+  cp "$DEBLOAT_PATCH" ./vendor_modules_blacklist_6.1.patch
+  if ! patch -p1 -F 3 < vendor_modules_blacklist_6.1.patch; then
+    echo ">>> 错误：vendor 模块屏蔽补丁应用失败，已中止编译"
+    exit 1
+  fi
+  cd "$WORKDIR/kernel_workspace"
+fi
+
 # ===== 添加 defconfig 配置项 =====
 echo ">>> 添加 defconfig 配置项..."
 DEFCONFIG_FILE=./common/arch/arm64/configs/gki_defconfig
@@ -431,6 +456,11 @@ echo "CONFIG_TMPFS_POSIX_ACL=y" >> "$DEFCONFIG_FILE"
 echo "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y" >> "$DEFCONFIG_FILE"
 #跳过将uapi标准头安装到 usr/include 目录的不必要操作，节省编译时间
 echo "CONFIG_HEADERS_INSTALL=n" >> "$DEFCONFIG_FILE"
+
+# 屏蔽指定 vendor 模块（配合 vendor_modules_blacklist_6.1.patch）
+if [[ "$BLOCK_DEBUG_MODULES" == [yY] ]]; then
+  echo "CONFIG_DEBLOAT_VENDOR_MODULES=\"$DEBLOAT_MODULES\"" >> "$DEFCONFIG_FILE"
+fi
 
 # 应用 CVE_2026_43499 修复补丁
 cd common
@@ -740,6 +770,9 @@ if [[ "$APPLY_UNICODE_BYPASS_FIX" == "y" || "$APPLY_UNICODE_BYPASS_FIX" == "Y" ]
 fi
 if [[ "$APPLY_MISC_OPT" == "y" || "$APPLY_MISC_OPT" == "Y" ]]; then
   ZIP_NAME="${ZIP_NAME}-miscopt"
+fi
+if [[ "$BLOCK_DEBUG_MODULES" == [yY] ]]; then
+  ZIP_NAME="${ZIP_NAME}-debloat"
 fi
 
 ZIP_NAME="${ZIP_NAME}-v$(date +%Y%m%d).zip"
