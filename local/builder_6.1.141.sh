@@ -497,6 +497,7 @@ if [[ "$APPLY_MISC_OPT" == [yY] ]]; then
     int_sqrt.patch
     clear_page_16bytes_align.patch
     reduce_freeze_timeout.patch
+    hide_adb_jdwp_sockets.patch
   )
   for p in "${PATCHES[@]}"; do
     echo ">>> 应用杂项优化补丁: $p"
